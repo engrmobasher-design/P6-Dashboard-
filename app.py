@@ -416,6 +416,30 @@ def card(col, label, value, help_=None):
     col.metric(label, value, help=help_)
 
 
+def load_baseline(file, sheet, hpd):
+    """Baseline schedule (.xer or Excel/CSV) -> id, bl_start, bl_finish, bl_dur, bl_units (one row per Activity ID)."""
+    file.seek(0)
+    if file.name.lower().endswith(".xer"):
+        b, _, _, _, _ = build_from_xer(parse_xer(file.getvalue()), hpd)
+        out = pd.DataFrame({"id": b["id"].astype(str), "bl_start": b["bl_start"], "bl_finish": b["bl_finish"],
+                            "bl_dur": b["orig_dur"], "bl_units": b["budget_units"]})
+    else:
+        raw = pd.read_csv(file) if file.name.lower().endswith(".csv") else pd.read_excel(file, sheet_name=sheet)
+        m = auto_map(raw.columns, ALIASES)
+        pick = lambda *ks: next((m[k] for k in ks if m[k]), None)
+        cid, cs, cf = pick("id"), pick("bl_start", "start"), pick("bl_finish", "finish")
+        if not (cid and cs and cf):
+            raise ValueError("Baseline file needs Activity ID, Start and Finish columns.")
+        cd, cu = pick("orig_dur"), pick("budget_units")
+        out = pd.DataFrame({"id": raw[cid].astype(str), "bl_start": raw[cs], "bl_finish": raw[cf],
+                            "bl_dur": raw[cd] if cd else np.nan, "bl_units": raw[cu] if cu else np.nan})
+    out["bl_start"] = pd.to_datetime(out["bl_start"], errors="coerce")
+    out["bl_finish"] = pd.to_datetime(out["bl_finish"], errors="coerce")
+    out["bl_dur"] = pd.to_numeric(out["bl_dur"], errors="coerce")
+    out["bl_units"] = pd.to_numeric(out["bl_units"], errors="coerce")
+    return out.drop_duplicates("id")
+
+
 def get_groq_key():
     """Key comes from Streamlit secrets / environment - never hard-code it."""
     try:
@@ -530,13 +554,14 @@ BRAND = ('<div class="brand"><div class="logo">PC</div><div><div class="t">Proje
          '<div class="s">Planning &amp; Progress · EPC</div></div></div><div class="sb-sec">Navigation</div>')
 
 NAV = [("Executive Summary", ":material/space_dashboard:"), ("Progress Analysis", ":material/trending_up:"),
-       ("WBS & Activity Codes", ":material/account_tree:"), ("Resources", ":material/engineering:"),
+       ("Baseline Comparison", ":material/compare_arrows:"), ("WBS & Activity Codes", ":material/account_tree:"), ("Resources", ":material/engineering:"),
        ("Schedule Performance", ":material/schedule:"), ("Monthly Progress", ":material/calendar_month:"),
        ("Data Validation", ":material/fact_check:"), ("Formulas & Assumptions", ":material/functions:"),
        ("AI Insights", ":material/auto_awesome:")]
 PAGE_DESC = {
     "Executive Summary": "Portfolio-level status, S-curve and key risks at the data date",
     "Progress Analysis": "Weighted planned vs actual progress at project, status and activity level",
+    "Baseline Comparison": "Updated schedule vs baseline: start, finish and duration variances",
     "WBS & Activity Codes": "Progress by WBS, Sub-WBS and Activity Code / Discipline",
     "Resources": "Budgeted vs actual units and resource-wise progress",
     "Schedule Performance": "Delays against baseline, critical and near-critical activities",
@@ -584,7 +609,7 @@ def page_title(name):
                 f'<div class="d">{html.escape(PAGE_DESC[name])}</div></div>', unsafe_allow_html=True)
 
 
-def draw_header(host, name, rep, dd, refresh, basis):
+def draw_header(host, name, rep, dd, refresh, basis, baseline=None):
     chip = lambda l, v, hl="": f'<div class="chip {hl}"><span>{l}</span><b>{v}</b></div>'
     fmt = lambda x, f: x.strftime(f) if x is not None and not pd.isna(x) else "—"
     host.markdown(
@@ -592,6 +617,7 @@ def draw_header(host, name, rep, dd, refresh, basis):
         f'<div class="sub">PLANNING &amp; PROJECT CONTROLS DASHBOARD</div></div><div class="chips">'
         f'{chip("Reporting date", fmt(rep, "%d %b %Y"))}{chip("Data date", fmt(dd, "%d %b %Y"), "hl")}'
         f'{chip("Progress basis", html.escape(basis) if basis else "—")}'
+        f'{chip("Baseline", html.escape(str(baseline)) if baseline else "—")}'
         f'{chip("Last refresh", fmt(refresh, "%d %b %Y · %H:%M"))}</div></div>', unsafe_allow_html=True)
 
 
@@ -611,13 +637,18 @@ def main():
 
     # ---------------- data source ----------------
     with sb.expander(":material/database: Data source", expanded=True):
-        up = st.file_uploader("P6 export (.xlsx / .csv) or .xer", type=["xlsx", "xls", "csv", "xer"])
-        up_res = st.file_uploader("Resource assignments (optional)", type=["xlsx", "xls", "csv"])
+        up = st.file_uploader("1. Updated schedule (current P6 file)", type=["xlsx", "xls", "csv", "xer"])
+        up_bl = st.file_uploader("2. Baseline P6 file (for comparison)", type=["xlsx", "xls", "csv", "xer"])
+        up_res = st.file_uploader("3. Resource assignments (optional)", type=["xlsx", "xls", "csv"])
         hpd = st.number_input("Hours per day (XER only)", 1.0, 24.0, 8.0)
         sheet = None
         if up is not None and not up.name.lower().endswith((".xer", ".csv")):
             up.seek(0)
-            sheet = st.selectbox("Activities sheet", pd.ExcelFile(up).sheet_names)
+            sheet = st.selectbox("Activities sheet (updated file)", pd.ExcelFile(up).sheet_names)
+        bl_sheet = None
+        if up_bl is not None and not up_bl.name.lower().endswith((".xer", ".csv")):
+            up_bl.seek(0)
+            bl_sheet = st.selectbox("Activities sheet (baseline file)", pd.ExcelFile(up_bl).sheet_names)
     if up is None:
         draw_header(hdr, "Project", now_local(), None, now_local(), None)
         with panel("Get started", "Upload a Primavera P6 export to begin"):
@@ -681,6 +712,26 @@ def main():
         res = res.copy()
         res["id"] = res["id"].astype(str)
 
+    bl, bl_deleted, baseline_label = None, pd.DataFrame(), None
+    df["bl_dur"], df["bl_units"] = df["orig_dur"], np.nan
+    if up_bl is not None:
+        try:
+            bl = load_baseline(up_bl, bl_sheet, hpd)
+        except Exception as e:
+            st.error(f"Baseline file could not be read: {e}")
+        if bl is not None:
+            baseline_label = up_bl.name
+            df = df.drop(columns=["bl_start", "bl_finish", "bl_dur", "bl_units"]).merge(
+                bl[["id", "bl_start", "bl_finish", "bl_dur", "bl_units"]], on="id", how="left")
+            df["budget_units"] = df["budget_units"].fillna(df["bl_units"])
+            bl_deleted = bl[~bl["id"].isin(df["id"])]
+            notes.append(f"Baseline '{up_bl.name}': {int(df['bl_start'].notna().sum())} activities matched by Activity ID; "
+                         f"{int(df['bl_start'].isna().sum())} new in update (no baseline dates); "
+                         f"{len(bl_deleted)} in baseline but missing from update.")
+    else:
+        notes.append("No baseline file uploaded: planned dates are the updated file's own baseline/target dates, "
+                     "so planned vs updated schedule comparison is not meaningful.")
+
     # ---------------- settings ----------------
     basis_opts = []
     if df["phys_pct"].notna().any(): basis_opts.append("Physical % Complete")
@@ -718,16 +769,19 @@ def main():
         df["Sub-WBS"] = parts.apply(lambda p: delim.join(p[:depth + 1])).replace("", np.nan)
 
     d_all = compute(df, dd, basis, weight_basis, tol, near)
-    draw_header(hdr, proj_name, rep_date, dd, st.session_state["refresh"], basis)
+    draw_header(hdr, proj_name, rep_date, dd, st.session_state["refresh"], basis, baseline_label)
     if sb.button(":material/refresh: Refresh data", use_container_width=True):
         st.session_state["refresh"] = now_local()
         st.rerun()
 
     # ---------------- filters ----------------
     d = d_all
-    with st.expander(":material/filter_alt: Filters  ·  WBS · Sub-WBS · Activity Codes · Resource · Status · Period"):
-        specs = [("WBS", "WBS"), ("Sub-WBS", "Sub-WBS")] + [(f"Code: {c}", c) for c in code_cols] + \
-                [("Activity Status", "_status")]
+    with st.expander(":material/filter_alt: Filters  —  pick a WBS, Activity Code, Resource, Status or period; every page updates", expanded=True):
+        if not code_cols:
+            st.caption("No Activity Code columns found. For Excel/CSV files, choose them in the sidebar under "
+                       "**Field mapping → Activity Code columns**. XER files load all codes automatically.")
+        specs = [("WBS", "WBS"), ("Sub-WBS", "Sub-WBS"), ("WBS (full path)", "wbs")] + \
+                [(f"Code: {c}", c) for c in code_cols] + [("Activity Status", "_status")]
         slots = []
         for i in range(0, len(specs) + 2, 4):
             slots += list(st.columns(4))
@@ -777,6 +831,19 @@ def main():
     delayed_t = tbl(d["delayed"], "SV %")
     crit_t = tbl(d["critical"] | d["near_critical"], "Total Float (d)")
     mt = monthly_table(scurve(d, dd, "M"))
+    cmp = d.copy()
+    cmp["fc_start"] = cmp["act_start"].fillna(cmp["start"])
+    cmp["fc_finish"] = cmp["act_finish"].fillna(cmp["finish"])
+    cmp["start_var"] = (cmp["fc_start"] - cmp["bl_start"]).dt.days
+    cmp["finish_var"] = (cmp["fc_finish"] - cmp["bl_finish"]).dt.days
+    cmp["dur_var"] = cmp["orig_dur"] - cmp["bl_dur"]
+    cmp_t = cmp[["id", "name", "WBS", "_status", "bl_start", "fc_start", "start_var", "bl_finish", "fc_finish",
+                 "finish_var", "bl_dur", "orig_dur", "dur_var"]].copy()
+    cmp_t.columns = ["Activity ID", "Activity Name", "WBS", "Status", "Baseline Start", "Current Start", "Start Var (d)",
+                     "Baseline Finish", "Current Finish", "Finish Var (d)", "Baseline Dur", "Current Dur", "Dur Var"]
+    for c_ in ["Baseline Start", "Current Start", "Baseline Finish", "Current Finish"]:
+        cmp_t[c_] = cmp_t[c_].dt.date
+    cmp_t = cmp_t.sort_values("Finish Var (d)", ascending=False)
     val = validate(d_all, mapping, code_cols, res, dd, notes)
 
     page_title(page)
@@ -866,6 +933,72 @@ def main():
         with panel("Activity-level progress", f"{len(al):,} activities"):
             show(al)
 
+    # ================= BASELINE COMPARISON =================
+    elif page == "Baseline Comparison":
+        if bl is None:
+            st.warning("No baseline file loaded. Upload your **Baseline P6 file** in the sidebar (Data source → 2). "
+                       "Until then planned dates come from the updated file itself, so there is nothing to compare.")
+        matched = cmp["bl_start"].notna() & cmp["bl_finish"].notna()
+        m = cmp[matched]
+        pf_bl, pf_fc = m["bl_finish"].max(), m["fc_finish"].max()
+        pvar = (pf_fc - pf_bl).days if pd.notna(pf_bl) and pd.notna(pf_fc) else None
+        c = st.columns(6)
+        kpi(c[0], "Matched Activities", f"{int(matched.sum()):,}", "found in baseline")
+        kpi(c[1], "New Activities", f"{int((~matched).sum()):,}", "not in baseline", AMBER)
+        kpi(c[2], "Deleted Activities", f"{len(bl_deleted):,}", "in baseline only", SLATE)
+        kpi(c[3], "Finish Slipped", f"{int((m['finish_var'] > 0).sum()):,}", f"avg {m['finish_var'].mean():+.1f} d" if len(m) else "", RED)
+        kpi(c[4], "Start Slipped", f"{int((m['start_var'] > 0).sum()):,}", f"avg {m['start_var'].mean():+.1f} d" if len(m) else "", AMBER)
+        kpi(c[5], "Project Finish Variance", f"{pvar:+d} d" if pvar is not None else "—",
+            f"BL {pf_bl:%d %b %y} → FC {pf_fc:%d %b %y}" if pvar is not None else "", RED if (pvar or 0) > 0 else TEAL)
+        st.write("")
+        gb = st.selectbox("Compare by", ["WBS", "Sub-WBS", "WBS (full path)"] + code_cols)
+        gcol = {"WBS (full path)": "wbs"}.get(gb, gb)
+        g = m.groupby(gcol, dropna=False).agg(Activities=("id", "count"), Avg_Start_Var=("start_var", "mean"),
+                                              Avg_Finish_Var=("finish_var", "mean"), Max_Finish_Var=("finish_var", "max"),
+                                              Slipped=("finish_var", lambda x: int((x > 0).sum())),
+                                              BL_Finish=("bl_finish", "max"), FC_Finish=("fc_finish", "max")).reset_index()
+        g[gcol] = g[gcol].astype(str)
+        g["Finish Var (d)"] = (g["FC_Finish"] - g["BL_Finish"]).dt.days
+        l, r = st.columns(2)
+        with l:
+            p = panel(f"Average finish variance by {gb}", "days vs baseline (positive = late)")
+            if g.empty:
+                p.info("Nothing to compare.")
+            else:
+                fig = go.Figure(go.Bar(x=g[gcol], y=g["Avg_Finish_Var"].round(1),
+                                       marker_color=[RED if v > 0 else TEAL for v in g["Avg_Finish_Var"].fillna(0)]))
+                fig.update_layout(bargap=0.35)
+                plot(p, fig, 320)
+        with r:
+            p = panel("Finish variance distribution", "number of activities")
+            fig = go.Figure(go.Histogram(x=m["finish_var"].dropna(), marker_color=NAVY, nbinsx=30))
+            fig.update_layout(bargap=0.05)
+            plot(p, fig, 320)
+        if not g.empty:
+            p = panel(f"Baseline vs forecast finish by {gb}", "latest finish date in each group")
+            fig = go.Figure()
+            for _, row in g.iterrows():
+                fig.add_scatter(x=[row[gcol]] * 2, y=[row["BL_Finish"], row["FC_Finish"]], mode="lines",
+                                line=dict(color="#cbd5e1", width=3), showlegend=False, hoverinfo="skip")
+            fig.add_scatter(x=g[gcol], y=g["BL_Finish"], mode="markers", name="Baseline finish",
+                            marker=dict(color=NAVY, size=11))
+            fig.add_scatter(x=g[gcol], y=g["FC_Finish"], mode="markers", name="Forecast finish",
+                            marker=dict(color=AMBER, size=11))
+            plot(p, fig, 340)
+            with panel(f"Baseline variance by {gb}"):
+                gt = g.rename(columns={gcol: gb, "Avg_Start_Var": "Avg Start Var (d)", "Avg_Finish_Var": "Avg Finish Var (d)",
+                                       "Max_Finish_Var": "Max Finish Var (d)", "Slipped": "Slipped Activities",
+                                       "BL_Finish": "Baseline Finish", "FC_Finish": "Forecast Finish"}).round(1)
+                gt["Baseline Finish"], gt["Forecast Finish"] = gt["Baseline Finish"].dt.date, gt["Forecast Finish"].dt.date
+                show(gt, ("Avg Start Var (d)", "Avg Finish Var (d)"))
+        with panel("Activity-level baseline comparison", f"{len(cmp_t):,} activities"):
+            show(cmp_t, ())
+        if bl is not None and len(bl_deleted):
+            with panel("In baseline but missing from the updated schedule", f"{len(bl_deleted):,} activities"):
+                dl = bl_deleted[["id", "bl_start", "bl_finish", "bl_dur"]].copy()
+                dl.columns = ["Activity ID", "Baseline Start", "Baseline Finish", "Baseline Dur"]
+                show(dl, ())
+
     # ================= WBS & CODES =================
     elif page == "WBS & Activity Codes":
         def grouped_chart(p, t, col):
@@ -885,6 +1018,8 @@ def main():
             show(wbt)
         with panel("Sub-WBS-wise table"):
             show(sbt)
+        with panel("WBS (full path) – progress for every WBS node"):
+            show(group_progress(d, "wbs"))
         if code_cols:
             cc = st.selectbox("Activity Code / Discipline", code_cols)
             ct = group_progress(d, cc)
@@ -1043,7 +1178,7 @@ start to actual finish (or data date). This is an approximation – P6 does not 
     sb.markdown('<div class="sb-sec">Export</div>', unsafe_allow_html=True)
     out = {"Overall": ov, "WBS": group_progress(d, "WBS"), "Sub-WBS": group_progress(d, "Sub-WBS"),
            "Status": group_progress(d, "_status"), "Resources": resource_table(res_f, d), "Monthly": mt,
-           "Delayed": delayed_t, "Critical": crit_t, "Validation": val}
+           "Delayed": delayed_t, "Critical": crit_t, "Baseline Comparison": cmp_t, "Validation": val}
     for cc in code_cols:
         out[f"Code-{cc}"[:31]] = group_progress(d, cc)
     sb.download_button(":material/download: Download Excel report", to_excel(out), "P6_Progress_Report.xlsx",
