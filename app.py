@@ -669,6 +669,9 @@ def main():
         elif mapping["resource"]:
             res = df[["id", "resource", "budget_units", "actual_units"]].dropna(subset=["resource"])
 
+    for k in ALIASES:                      # XER exports don't carry every field: add missing ones as empty
+        if k not in df.columns:
+            df[k] = np.nan
     for c in DATE_FIELDS:
         df[c] = pd.to_datetime(df[c], errors="coerce")
     for c in NUM_FIELDS:
