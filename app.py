@@ -110,25 +110,33 @@ def parse_xer(raw: bytes):
     return out
 
 
-def build_from_xer(tabs, hours_per_day=8.0):
+def build_from_xer(tabs, hours_per_day=8.0, proj_id=None):
     t = tabs["TASK"].copy()
+    if proj_id is not None and "proj_id" in t:
+        t = t[t["proj_id"].astype(str) == str(proj_id)].copy()
     notes = []
-    # WBS path (project root node skipped)
+    # WBS hierarchy: one column per level ("WBS L1", "WBS L2", ...) labelled "code – name"; project root skipped
     if "PROJWBS" in tabs:
-        w = tabs["PROJWBS"].set_index("wbs_id")
+        w = tabs["PROJWBS"].drop_duplicates("wbs_id").set_index("wbs_id")
 
-        def path(i):
+        def plist(i):
             parts, seen = [], set()
             while i in w.index and i not in seen:
                 seen.add(i)
                 if w.at[i, "proj_node_flag"] != "Y":
-                    parts.append(str(w.at[i, "wbs_short_name"]))
+                    sn = str(w.at[i, "wbs_short_name"])
+                    nm = w.at[i, "wbs_name"] if "wbs_name" in w.columns else np.nan
+                    parts.append(f"{sn} – {nm}" if pd.notna(nm) and str(nm) != sn else sn)
                 i = w.at[i, "parent_wbs_id"]
-            return ".".join(reversed(parts))
+            return parts[::-1]
 
-        t["wbs"] = t["wbs_id"].map(path)
+        pl = t["wbs_id"].map(plist)
+        t["wbs"] = pl.map(lambda p: ".".join(x.split(" – ")[0] for x in p))
+        t["_wbs_leaf"] = pl.map(lambda p: p[-1] if p else np.nan)
+        for k in range(min(int(pl.map(len).max()) if len(pl) else 0, 8)):
+            t[f"WBS L{k + 1}"] = pl.map(lambda p, k=k: p[k] if len(p) > k else np.nan)
     g = lambda c: t[c] if c in t else pd.Series(np.nan, index=t.index)
-    df = pd.DataFrame({
+    cols = {
         "id": g("task_code"), "name": g("task_name"), "wbs": t.get("wbs", np.nan),
         "status": g("status_code").map({"TK_NotStart": "Not Started", "TK_Active": "In Progress",
                                         "TK_Complete": "Completed"}),
@@ -142,17 +150,23 @@ def build_from_xer(tabs, hours_per_day=8.0):
         "remain_units": g("remain_work_qty"),
         "float": pd.to_numeric(g("total_float_hr_cnt"), errors="coerce") / hours_per_day,
         "_task_id": g("task_id"),
-    })
-    notes.append("XER: Baseline Start/Finish are taken from the schedule's TARGET dates (the XER does not "
-                 "carry a separate baseline project). Use the Excel export if you need a true baseline.")
-    notes.append(f"XER: durations/float converted from hours using {hours_per_day:g} h/day.")
-    # Activity codes -> one column per code type
+    }
+    for c in t.columns:
+        if c.startswith("WBS L") or c == "_wbs_leaf":
+            cols[c] = t[c]
+    df = pd.DataFrame(cols)
+    notes.append(f"XER: durations and float converted from hours using {hours_per_day:g} h/day.")
+    # Activity codes -> one column per code type, values labelled "code – description"
     code_cols = []
     if all(k in tabs for k in ("TASKACTV", "ACTVCODE", "ACTVTYPE")):
+        ac = tabs["ACTVCODE"].copy()
+        nm = ac["actv_code_name"] if "actv_code_name" in ac else pd.Series(np.nan, index=ac.index)
+        ac["label"] = np.where(nm.notna() & (nm != ac["short_name"]), ac["short_name"] + " – " + nm.astype(str),
+                               ac["short_name"])
         m = (tabs["TASKACTV"][["task_id", "actv_code_type_id", "actv_code_id"]]
-             .merge(tabs["ACTVCODE"][["actv_code_id", "short_name"]], on="actv_code_id")
+             .merge(ac[["actv_code_id", "label"]], on="actv_code_id")
              .merge(tabs["ACTVTYPE"][["actv_code_type_id", "actv_code_type"]], on="actv_code_type_id"))
-        piv = m.pivot_table(index="task_id", columns="actv_code_type", values="short_name", aggfunc="first")
+        piv = m.pivot_table(index="task_id", columns="actv_code_type", values="label", aggfunc="first")
         code_cols = list(piv.columns)
         df = df.merge(piv, left_on="_task_id", right_index=True, how="left")
     # Resource assignments
@@ -162,11 +176,14 @@ def build_from_xer(tabs, hours_per_day=8.0):
         num = lambda c: pd.to_numeric(r[c], errors="coerce").fillna(0) if c in r else 0
         r["actual_units"] = num("act_reg_qty") + num("act_ot_qty")
         r["budget_units"] = num("target_qty")
-        r = r.merge(df[["_task_id", "id"]], left_on="task_id", right_on="_task_id", how="left")
+        r = r.merge(df[["_task_id", "id"]], left_on="task_id", right_on="_task_id", how="left").dropna(subset=["id"])
         res = r[["id", "rsrc_name", "budget_units", "actual_units"]].rename(columns={"rsrc_name": "resource"})
     dd = None
     if "PROJECT" in tabs and "last_recalc_date" in tabs["PROJECT"]:
-        dd = pd.to_datetime(tabs["PROJECT"]["last_recalc_date"], errors="coerce").max()
+        pj = tabs["PROJECT"]
+        if proj_id is not None and "proj_id" in pj:
+            pj = pj[pj["proj_id"].astype(str) == str(proj_id)]
+        dd = pd.to_datetime(pj["last_recalc_date"], errors="coerce").max()
     return df.drop(columns=["_task_id"]), res, code_cols, dd, notes
 
 
@@ -416,27 +433,44 @@ def card(col, label, value, help_=None):
     col.metric(label, value, help=help_)
 
 
-def load_baseline(file, sheet, hpd):
-    """Baseline schedule (.xer or Excel/CSV) -> id, bl_start, bl_finish, bl_dur, bl_units (one row per Activity ID)."""
-    file.seek(0)
-    if file.name.lower().endswith(".xer"):
-        b, _, _, _, _ = build_from_xer(parse_xer(file.getvalue()), hpd)
-        out = pd.DataFrame({"id": b["id"].astype(str), "bl_start": b["bl_start"], "bl_finish": b["bl_finish"],
-                            "bl_dur": b["orig_dur"], "bl_units": b["budget_units"]})
-    else:
-        raw = pd.read_csv(file) if file.name.lower().endswith(".csv") else pd.read_excel(file, sheet_name=sheet)
-        m = auto_map(raw.columns, ALIASES)
-        pick = lambda *ks: next((m[k] for k in ks if m[k]), None)
-        cid, cs, cf = pick("id"), pick("bl_start", "start"), pick("bl_finish", "finish")
-        if not (cid and cs and cf):
-            raise ValueError("Baseline file needs Activity ID, Start and Finish columns.")
-        cd, cu = pick("orig_dur"), pick("budget_units")
-        out = pd.DataFrame({"id": raw[cid].astype(str), "bl_start": raw[cs], "bl_finish": raw[cf],
-                            "bl_dur": raw[cd] if cd else np.nan, "bl_units": raw[cu] if cu else np.nan})
-    out["bl_start"] = pd.to_datetime(out["bl_start"], errors="coerce")
-    out["bl_finish"] = pd.to_datetime(out["bl_finish"], errors="coerce")
-    out["bl_dur"] = pd.to_numeric(out["bl_dur"], errors="coerce")
-    out["bl_units"] = pd.to_numeric(out["bl_units"], errors="coerce")
+@st.cache_data(show_spinner=False)
+def xer_projects(raw: bytes):
+    """Projects contained in an XER (an export can hold several, e.g. baseline + current)."""
+    tabs = parse_xer(raw)
+    if "TASK" not in tabs:
+        return []
+    if "proj_id" not in tabs["TASK"]:
+        return [(None, "Project")]
+    names = {}
+    if "PROJECT" in tabs and "proj_short_name" in tabs["PROJECT"]:
+        names = dict(zip(tabs["PROJECT"]["proj_id"], tabs["PROJECT"]["proj_short_name"]))
+    return [(pid, f"{names.get(pid, pid)}  ·  {n:,} activities")
+            for pid, n in tabs["TASK"]["proj_id"].value_counts().items()]
+
+
+@st.cache_data(show_spinner="Reading XER file...")
+def read_xer(raw: bytes, hpd: float, proj_id):
+    tabs = parse_xer(raw)
+    if "TASK" not in tabs:
+        raise ValueError("No TASK table found - is this a Primavera P6 .xer file?")
+    df, res, code_cols, dd, notes = build_from_xer(tabs, hpd, proj_id)
+    name = None
+    if "PROJECT" in tabs and "proj_short_name" in tabs["PROJECT"]:
+        pj = tabs["PROJECT"]
+        if proj_id is not None and "proj_id" in pj:
+            pj = pj[pj["proj_id"].astype(str) == str(proj_id)]
+        if pj["proj_short_name"].notna().any():
+            name = str(pj["proj_short_name"].dropna().iloc[0])
+    return df, res, code_cols, dd, notes, name
+
+
+def baseline_from_df(b):
+    """Baseline schedule -> one row per Activity ID with its baseline dates, duration and units."""
+    out = pd.DataFrame({"id": b["id"].astype(str),
+                        "bl_start": pd.to_datetime(b["bl_start"], errors="coerce").fillna(pd.to_datetime(b["start"], errors="coerce")),
+                        "bl_finish": pd.to_datetime(b["bl_finish"], errors="coerce").fillna(pd.to_datetime(b["finish"], errors="coerce")),
+                        "bl_dur": pd.to_numeric(b["orig_dur"], errors="coerce"),
+                        "bl_units": pd.to_numeric(b["budget_units"], errors="coerce")})
     return out.drop_duplicates("id")
 
 
@@ -624,6 +658,11 @@ def draw_header(host, name, rep, dd, refresh, basis, baseline=None):
 # ----------------------------------------------------------------------------------------------
 # 7. APP
 # ----------------------------------------------------------------------------------------------
+def clear_filters():
+    for k in [k for k in st.session_state if str(k).startswith("f_")]:
+        del st.session_state[k]
+
+
 def main():
     st.set_page_config(page_title="Project Controls Dashboard", page_icon=":material/analytics:",
                        layout="wide", initial_sidebar_state="expanded")
@@ -633,74 +672,54 @@ def main():
     opts = [f"{ic} {nm}" for nm, ic in NAV]
     page = NAV[opts.index(sb.radio("Navigation", opts, label_visibility="collapsed"))][0]
     sb.markdown('<div class="sb-sec">Workspace</div>', unsafe_allow_html=True)
+    hpd = sb.number_input("Hours per day (XER durations)", 1.0, 24.0, 8.0)
     hdr = st.empty()
 
-    # ---------------- data source ----------------
-    with sb.expander(":material/database: Data source", expanded=True):
-        up = st.file_uploader("1. Updated schedule (current P6 file)", type=["xlsx", "xls", "csv", "xer"])
-        up_bl = st.file_uploader("2. Baseline P6 file (for comparison)", type=["xlsx", "xls", "csv", "xer"])
-        up_res = st.file_uploader("3. Resource assignments (optional)", type=["xlsx", "xls", "csv"])
-        hpd = st.number_input("Hours per day (XER only)", 1.0, 24.0, 8.0)
-        sheet = None
-        if up is not None and not up.name.lower().endswith((".xer", ".csv")):
-            up.seek(0)
-            sheet = st.selectbox("Activities sheet (updated file)", pd.ExcelFile(up).sheet_names)
-        bl_sheet = None
-        if up_bl is not None and not up_bl.name.lower().endswith((".xer", ".csv")):
-            up_bl.seek(0)
-            bl_sheet = st.selectbox("Activities sheet (baseline file)", pd.ExcelFile(up_bl).sheet_names)
+    # ---------------- the two upload tabs ----------------
+    loaded = st.session_state.get("up_upd") is not None
+    up_bl = up = None
+    pid_bl = pid_up = None
+    with st.expander(":material/upload_file: Upload Primavera XER files", expanded=not loaded):
+        t_bl, t_up = st.tabs(["①  Baseline XER", "②  Updated XER"])
+        with t_bl:
+            up_bl = st.file_uploader("Baseline schedule (.xer)", type=["xer"], key="up_bl")
+            if up_bl is not None:
+                pr = xer_projects(up_bl.getvalue())
+                if len(pr) > 1:
+                    pid_bl = st.selectbox("This file holds several projects - choose the baseline project",
+                                          [p[0] for p in pr], format_func=dict(pr).get, key="pid_bl")
+                elif pr:
+                    pid_bl = pr[0][0]
+        with t_up:
+            up = st.file_uploader("Updated schedule (.xer)", type=["xer"], key="up_upd")
+            if up is not None:
+                pr = xer_projects(up.getvalue())
+                if len(pr) > 1:
+                    pid_up = st.selectbox("This file holds several projects - choose the updated project",
+                                          [p[0] for p in pr], format_func=dict(pr).get, key="pid_up")
+                elif pr:
+                    pid_up = pr[0][0]
     if up is None:
         draw_header(hdr, "Project", now_local(), None, now_local(), None)
-        with panel("Get started", "Upload a Primavera P6 export to begin"):
-            st.markdown("Use the **Data source** panel in the left navigation to upload a P6 **.xer** file or an "
-                        "**Excel / CSV** export (Activities sheet, plus optional resource assignments). Activity "
-                        "Codes become filters automatically.")
+        with panel("Get started", "two files are all you need"):
+            st.markdown("Upload your **Baseline XER** in tab ① and your **Updated XER** in tab ② above. "
+                        "WBS levels, Activity Codes and Resources become filters automatically. "
+                        "The baseline is optional, but without it nothing can be compared.")
         return
 
-    sig = (up.name, up.size)
+    sig = (up.name, up.size, up_bl.name if up_bl else None, up_bl.size if up_bl else None)
     if st.session_state.get("sig") != sig:
         st.session_state["sig"], st.session_state["refresh"] = sig, now_local()
 
-    notes, res, code_cols, dd_file, proj_default = [], None, [], None, "Project"
-    up.seek(0)
-    if up.name.lower().endswith(".xer"):
-        tabs = parse_xer(up.getvalue())
-        raw, res, code_cols, dd_file, notes = build_from_xer(tabs, hpd)
-        mapping = {k: (k if k in raw.columns and raw[k].notna().any() else None) for k in ALIASES}
-        df = raw.copy()
-        try:
-            proj_default = str(tabs["PROJECT"]["proj_short_name"].dropna().iloc[0])
-        except Exception:
-            pass
-    else:
-        raw = pd.read_csv(up) if up.name.lower().endswith(".csv") else pd.read_excel(up, sheet_name=sheet)
-        auto = auto_map(raw.columns, ALIASES)
-        mapping = {}
-        with sb.expander(":material/tune: Field mapping"):
-            for k in ALIASES:
-                o = ["—"] + list(raw.columns)
-                v = st.selectbox(LABELS[k], o, index=o.index(auto[k]) if auto[k] in o else 0, key=f"map_{k}")
-                mapping[k] = None if v == "—" else v
-            other = [c for c in raw.columns if c not in mapping.values()]
-            code_cols = st.multiselect("Activity Code columns (become filters)", other)
-        if mapping["id"] is None or mapping["name"] is None:
-            draw_header(hdr, proj_default, now_local(), None, st.session_state["refresh"], None)
-            st.error("Activity ID and Activity Name must be mapped (sidebar → Field mapping).")
-            return
-        df = pd.DataFrame({k: raw[v] if v else np.nan for k, v in mapping.items()})
-        for c in code_cols:
-            df[c] = raw[c].values
-        if up_res is not None:
-            rr = pd.read_csv(up_res) if up_res.name.lower().endswith(".csv") else pd.read_excel(up_res)
-            rm = auto_map(rr.columns, RES_ALIASES)
-            if rm["id"] and rm["resource"]:
-                res = pd.DataFrame({k: rr[v] if v else 0 for k, v in rm.items()})
-            else:
-                st.warning("Resource file needs Activity ID and Resource columns – ignored.")
-        elif mapping["resource"]:
-            res = df[["id", "resource", "budget_units", "actual_units"]].dropna(subset=["resource"])
-
-    for k in ALIASES:                      # XER exports don't carry every field: add missing ones as empty
+    try:
+        df, res, code_cols, dd_file, notes, proj_default = read_xer(up.getvalue(), hpd, pid_up)
+    except Exception as e:
+        st.error(f"Updated XER could not be read: {e}")
+        return
+    proj_default = proj_default or "Project"
+    wbs_cols = [c for c in df.columns if c.startswith("WBS L")]
+    mapping = {k: (k if k in df.columns and df[k].notna().any() else None) for k in ALIASES}
+    for k in ALIASES:
         if k not in df.columns:
             df[k] = np.nan
     for c in DATE_FIELDS:
@@ -712,35 +731,37 @@ def main():
         res = res.copy()
         res["id"] = res["id"].astype(str)
 
+    # ---------------- baseline merge ----------------
     bl, bl_deleted, baseline_label = None, pd.DataFrame(), None
     df["bl_dur"], df["bl_units"] = df["orig_dur"], np.nan
     if up_bl is not None:
         try:
-            bl = load_baseline(up_bl, bl_sheet, hpd)
+            braw = read_xer(up_bl.getvalue(), hpd, pid_bl)[0]
+            braw["id"] = braw["id"].astype(str)
+            bl = baseline_from_df(braw)
         except Exception as e:
-            st.error(f"Baseline file could not be read: {e}")
-        if bl is not None:
-            baseline_label = up_bl.name
-            df = df.drop(columns=["bl_start", "bl_finish", "bl_dur", "bl_units"]).merge(
-                bl[["id", "bl_start", "bl_finish", "bl_dur", "bl_units"]], on="id", how="left")
-            df["budget_units"] = df["budget_units"].fillna(df["bl_units"])
-            bl_deleted = bl[~bl["id"].isin(df["id"])]
-            notes.append(f"Baseline '{up_bl.name}': {int(df['bl_start'].notna().sum())} activities matched by Activity ID; "
-                         f"{int(df['bl_start'].isna().sum())} new in update (no baseline dates); "
-                         f"{len(bl_deleted)} in baseline but missing from update.")
+            st.error(f"Baseline XER could not be read: {e}")
+    if bl is not None:
+        baseline_label = up_bl.name
+        df = df.drop(columns=["bl_start", "bl_finish", "bl_dur", "bl_units"]).merge(
+            bl[["id", "bl_start", "bl_finish", "bl_dur", "bl_units"]], on="id", how="left")
+        df["budget_units"] = df["budget_units"].fillna(df["bl_units"])
+        bl_deleted = bl[~bl["id"].isin(df["id"])]
+        notes.append(f"Baseline '{up_bl.name}': {int(df['bl_start'].notna().sum())} activities matched by Activity ID; "
+                     f"{int(df['bl_start'].isna().sum())} new in update (no baseline dates); "
+                     f"{len(bl_deleted)} in baseline but missing from update.")
     else:
-        notes.append("No baseline file uploaded: planned dates are the updated file's own baseline/target dates, "
-                     "so planned vs updated schedule comparison is not meaningful.")
+        notes.append("No baseline XER uploaded: planned dates are the updated file's own target dates, so the "
+                     "comparison with baseline is not meaningful.")
 
     # ---------------- settings ----------------
     basis_opts = []
     if df["phys_pct"].notna().any(): basis_opts.append("Physical % Complete")
     if df["actual_units"].notna().any(): basis_opts.append("Units % Complete")
     if df["orig_dur"].notna().any() and df["rem_dur"].notna().any(): basis_opts.append("Duration % Complete")
-    if df["pct"].notna().any(): basis_opts.append("Reported % Complete")
     if not basis_opts:
         draw_header(hdr, proj_default, now_local(), None, st.session_state["refresh"], None)
-        st.error("No progress field available (Physical %, Units, Duration or % Complete).")
+        st.error("The updated XER has no progress fields (physical %, units or durations).")
         return
     dd_default = dd_file if dd_file is not None and not pd.isna(dd_file) else \
         max([df[c].max() for c in ("act_start", "act_finish") if df[c].notna().any()] or [pd.Timestamp.today()])
@@ -751,22 +772,16 @@ def main():
         basis = st.selectbox("Actual progress basis", basis_opts)
         weight_basis = st.selectbox("Weighting basis", ["Budgeted Units", "Original Duration", "Equal weight"])
         tol = st.slider("'Behind' tolerance (% pts)", 0.0, 10.0, 1.0, 0.5)
-        fl_div = st.selectbox("Total Float unit in file", ["Days", "Hours (÷8)"])
-        near = st.number_input("Near-critical if float ≤ (days)", 1, 100, 10)
+        near = st.number_input("Near-critical if float <= (days)", 1, 100, 10)
         freq = st.radio("S-curve interval", ["M", "W"], format_func=lambda x: "Monthly" if x == "M" else "Weekly",
                         horizontal=True)
-        delim = st.text_input("WBS delimiter", ".")
-        depth = st.number_input("WBS level = first N segments", 1, 6, 1)
-    if fl_div.startswith("Hours"):
-        df["float"] = df["float"] / 8.0
+        wl = st.number_input("WBS level used in charts / tables", 1, max(1, len(wbs_cols)), 1) if wbs_cols else 1
 
-    wbs_s = df["wbs"].astype(str).where(df["wbs"].notna(), "")
-    parts = wbs_s.str.split(delim, regex=False) if delim else wbs_s.str.split()
-    df["WBS"] = parts.apply(lambda p: delim.join(p[:depth])).replace("", np.nan)
-    if mapping.get("sub_wbs") and df["sub_wbs"].notna().any():
-        df["Sub-WBS"] = df["sub_wbs"]
-    else:
-        df["Sub-WBS"] = parts.apply(lambda p: delim.join(p[:depth + 1])).replace("", np.nan)
+    # WBS / Sub-WBS used by the charts: chosen level and the one below it (falls back to the deepest node)
+    leaf = df["_wbs_leaf"] if "_wbs_leaf" in df else pd.Series(np.nan, index=df.index)
+    lv = lambda n: df[f"WBS L{n}"] if f"WBS L{n}" in df else pd.Series(np.nan, index=df.index)
+    df["WBS"] = lv(wl).fillna(leaf)
+    df["Sub-WBS"] = lv(wl + 1).fillna(df["WBS"])
 
     d_all = compute(df, dd, basis, weight_basis, tol, near)
     draw_header(hdr, proj_name, rep_date, dd, st.session_state["refresh"], basis, baseline_label)
@@ -775,35 +790,81 @@ def main():
         st.rerun()
 
     # ---------------- filters ----------------
-    d = d_all
-    with st.expander(":material/filter_alt: Filters  —  pick a WBS, Activity Code, Resource, Status or period; every page updates", expanded=True):
-        if not code_cols:
-            st.caption("No Activity Code columns found. For Excel/CSV files, choose them in the sidebar under "
-                       "**Field mapping → Activity Code columns**. XER files load all codes automatically.")
-        specs = [("WBS", "WBS"), ("Sub-WBS", "Sub-WBS"), ("WBS (full path)", "wbs")] + \
-                [(f"Code: {c}", c) for c in code_cols] + [("Activity Status", "_status")]
-        slots = []
-        for i in range(0, len(specs) + 2, 4):
-            slots += list(st.columns(4))
-        for (label, col), slot in zip(specs, slots):
-            vals = sorted(d[col].dropna().astype(str).unique())
-            s = slot.multiselect(label, vals, key=f"f_{label}")
-            if s:
-                d = d[d[col].astype(str).isin(s)]
-        k = len(specs)
-        if res is not None and not res.empty:
-            rsel = slots[k].multiselect("Resource", sorted(res["resource"].dropna().astype(str).unique()), key="f_res")
-            if rsel:
-                d = d[d["id"].isin(res.loc[res["resource"].astype(str).isin(rsel), "id"].unique())]
-            k += 1
-        lo, hi = d_all["bl_start"].min(), d_all["bl_finish"].max()
-        if pd.notna(lo) and pd.notna(hi):
-            rng = slots[k].date_input("Date period (baseline overlap)", (lo.date(), hi.date()), key="f_rng")
-            if isinstance(rng, tuple) and len(rng) == 2:
-                a, b = pd.Timestamp(rng[0]), pd.Timestamp(rng[1])
-                d = d[((d["bl_finish"] >= a) & (d["bl_start"] <= b)) | d["bl_start"].isna()]
+    d, active = d_all, []
+
+    def msel(host, label, key, options):
+        k = f"f_{key}"
+        st.session_state[k] = [v for v in st.session_state.get(k, []) if v in options]
+        sel = host.multiselect(label, options, key=k)
+        if sel:
+            active.append(f"{label}: {len(sel)}")
+        return sel
+
+    with st.expander(":material/filter_alt: Filters  -  every page, chart and table follows these", expanded=True):
+        c1, c2 = st.columns([4, 1])
+        q = c1.text_input("Search Activity ID or name", key="f_q", placeholder="e.g. A1020 or Excavation")
+        c2.write("")
+        c2.button(":material/restart_alt: Reset all", on_click=clear_filters, use_container_width=True)
+        if q:
+            d = d[d["id"].str.contains(q, case=False, regex=False) | d["name"].astype(str).str.contains(q, case=False, regex=False)]
+            active.append(f"Search: {q}")
+        f_wbs, f_code, f_stat, f_res = st.tabs(["WBS / Phase levels", f"Activity Codes ({len(code_cols)})",
+                                               "Status & Flags", "Resource & Period"])
+        with f_wbs:
+            if not wbs_cols:
+                st.caption("No WBS hierarchy found in this XER.")
+            cols = st.columns(4)
+            for i, c in enumerate(wbs_cols):          # cascading: each level lists only what is left
+                sel = msel(cols[i % 4], f"WBS Level {i + 1}", c, sorted(d[c].dropna().astype(str).unique()))
+                if sel:
+                    d = d[d[c].astype(str).isin(sel)]
+        with f_code:
+            if not code_cols:
+                st.caption("No Activity Codes are assigned in this XER.")
+            cols = st.columns(4)
+            for i, c in enumerate(code_cols):
+                sel = msel(cols[i % 4], c, f"code_{c}", sorted(d[c].dropna().astype(str).unique()))
+                if sel:
+                    d = d[d[c].astype(str).isin(sel)]
+        with f_stat:
+            a1, a2, a3 = st.columns(3)
+            sel = msel(a1, "Activity Status", "status", [x for x in STATUSES if x in set(d["_status"])])
+            if sel:
+                d = d[d["_status"].isin(sel)]
+            flags = {"Critical": "critical", "Near-critical": "near_critical", "Delayed (any)": "delayed",
+                     "Behind schedule": "behind", "Late start": "late_start", "Late finish vs baseline": "late_finish"}
+            sel = msel(a2, "Show only (match any)", "flags", list(flags))
+            if sel:
+                m_ = pd.Series(False, index=d.index)
+                for x in sel:
+                    m_ |= d[flags[x]].fillna(False).astype(bool)
+                d = d[m_]
+            lo_p, hi_p = a3.slider("Actual progress range (%)", 0, 100, (0, 100), key="f_prog")
+            if (lo_p, hi_p) != (0, 100):
+                d = d[(d["actual_frac"] * 100 >= lo_p) & (d["actual_frac"] * 100 <= hi_p)]
+                active.append(f"Progress {lo_p}-{hi_p}%")
+        with f_res:
+            r1, r2 = st.columns(2)
+            if res is not None and not res.empty:
+                rsel = msel(r1, "Resource", "res", sorted(res["resource"].dropna().astype(str).unique()))
+                if rsel:
+                    d = d[d["id"].isin(res.loc[res["resource"].astype(str).isin(rsel), "id"].unique())]
+            else:
+                r1.caption("No resource assignments in this XER.")
+            lo, hi = d_all["bl_start"].min(), d_all["bl_finish"].max()
+            if pd.notna(lo) and pd.notna(hi):
+                dbasis = r2.radio("Period applies to", ["Baseline dates", "Current dates"], horizontal=True, key="f_pb")
+                rng = r2.date_input("Date period (activities overlapping it)", (lo.date(), hi.date()), key="f_rng")
+                if isinstance(rng, tuple) and len(rng) == 2 and (rng[0], rng[1]) != (lo.date(), hi.date()):
+                    a, b = pd.Timestamp(rng[0]), pd.Timestamp(rng[1])
+                    s_, f_ = (d["bl_start"], d["bl_finish"]) if dbasis == "Baseline dates" else \
+                             (d["act_start"].fillna(d["start"]), d["act_finish"].fillna(d["finish"]))
+                    d = d[(f_ >= a) & (s_ <= b)]
+                    active.append(f"Period {rng[0]:%d %b %y} - {rng[1]:%d %b %y}")
+        if active:
+            st.markdown("**Active filters:** " + "  ·  ".join(active))
     if d.empty:
-        st.warning("No activities match the selected filters.")
+        st.warning("No activities match the selected filters. Use **Reset all** to clear them.")
         return
     res_f = res[res["id"].isin(d["id"])] if res is not None else None
     P, A = overall(d)
@@ -988,7 +1049,9 @@ def main():
             with panel(f"Baseline variance by {gb}"):
                 gt = g.rename(columns={gcol: gb, "Avg_Start_Var": "Avg Start Var (d)", "Avg_Finish_Var": "Avg Finish Var (d)",
                                        "Max_Finish_Var": "Max Finish Var (d)", "Slipped": "Slipped Activities",
-                                       "BL_Finish": "Baseline Finish", "FC_Finish": "Forecast Finish"}).round(1)
+                                       "BL_Finish": "Baseline Finish", "FC_Finish": "Forecast Finish"})
+                for c_ in ["Avg Start Var (d)", "Avg Finish Var (d)", "Max Finish Var (d)"]:
+                    gt[c_] = gt[c_].round(1)
                 gt["Baseline Finish"], gt["Forecast Finish"] = gt["Baseline Finish"].dt.date, gt["Forecast Finish"].dt.date
                 show(gt, ("Avg Start Var (d)", "Avg Finish Var (d)"))
         with panel("Activity-level baseline comparison", f"{len(cmp_t):,} activities"):
